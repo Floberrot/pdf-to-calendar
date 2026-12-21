@@ -30,6 +30,7 @@ from app.pdf.locate import (
     LocateFailure,
     LocateResult,
     Rect,
+    WordYTolerance,
     build_candidates,
     list_names,
     locate,
@@ -121,15 +122,15 @@ def _tight_export(**kwargs) -> Grid:
         (" ".join(reversed(n.split())).replace(" ", "\n"), _two_line_cells(i))
         for i, n in enumerate(TEAM)
     )
-    return _rows(
-        LUN_14,
-        people=people,
-        header_valign="bottom",
-        name_valign="middle",
-        pad_y=1.0,
-        row_height=33.0,
-        **kwargs,
-    )
+    options = {"pad_y": 1.0, "row_height": 33.0, **kwargs}
+    return _rows(LUN_14, people=people, header_valign="bottom", name_valign="middle", **options)
+
+
+# Même export en petite police (retour utilisateur, planning réel) : horaires,
+# prénom, 2e ligne d'horaires et NOM sont décalés chacun de moins de 3 pt en
+# hauteur. pdfplumber en faisait une seule ligne de caractères, triée par x :
+# « S o ph ie », « 1 3 h - 1 6 h »… et des chiffres isolés pris pour des dates.
+_INTERLEAVED = {"font_size": 4.5, "pad_y": 1.0, "row_height": 18.2}
 
 
 CASES = [
@@ -372,6 +373,24 @@ CASES = [
         **_one(_tight_export(), target="Sophie\nMARTIN", typed="Sophie MARTIN"),
     ),
     Case(
+        "export_serre_lignes_entrelacees_prenom",
+        **_one(_tight_export(**_INTERLEAVED), target="Sophie\nMARTIN", typed="Sophie"),
+    ),
+    Case(
+        "export_serre_lignes_entrelacees_nom",
+        **_one(_tight_export(**_INTERLEAVED), target="Sophie\nMARTIN", typed="MARTIN"),
+    ),
+    # Fond de case invisible à mi-hauteur de la personne, traversant le
+    # prénom : « SURGAND » tapé seul ne remontait pas jusqu'à « Floran ».
+    Case(
+        "export_serre_fonds_coupes_nom_tape",
+        **_one(_tight_export(split_fills=True), target="Sophie\nMARTIN", typed="MARTIN"),
+    ),
+    Case(
+        "export_serre_fonds_coupes_prenom_tape",
+        **_one(_tight_export(split_fills=True), target="Sophie\nMARTIN", typed="Sophie"),
+    ),
+    Case(
         "export_serre_premiere_personne",
         **_one(_tight_export(), target="Jean\nDUPONT", typed="Jean"),
     ),
@@ -513,7 +532,8 @@ def _words(page, rect: Rect, *, touching: bool) -> set[str]:
         min(float(page.height), rect.bottom),
     )
     region = page.crop(bbox) if touching else page.within_bbox(bbox)
-    return {w["text"] for w in region.extract_words()}
+    # Même lecture des mots que `locate` (lignes entrelacées, voir _INTERLEAVED).
+    return {w["text"] for w in region.extract_words(y_tolerance=WordYTolerance)}
 
 
 def _candidates(case: Case) -> tuple[list[str], tuple[str, ...]]:
