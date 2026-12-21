@@ -59,7 +59,13 @@ class Grid:
     personne. `"columns"` : l'inverse, une colonne par personne (noms dans la
     ligne d'en-tête) et une ligne par date. Dans un texte, « \\n » passe à la
     ligne dans la case ; dans un nom (lignes) ou une date (colonnes), « | » le
-    répartit sur plusieurs colonnes (ex. « 1042|DUPONT|Jean »)."""
+    répartit sur plusieurs colonnes (ex. « 1042|DUPONT|Jean »).
+
+    Alignement vertical : `valign` pour toutes les cases, sauf la ligne
+    d'en-tête (`header_valign`) et les noms (`name_valign`) quand ils sont
+    donnés. Avec `pad_y` réduit et `row_height` au-dessus du contenu, on
+    obtient un export de tableur serré : dates collées en bas de leur case,
+    horaires en haut, nom centré."""
 
     dates: tuple[str, ...]
     people: tuple[tuple[str, tuple[str, ...]], ...]
@@ -71,6 +77,10 @@ class Grid:
     footer: str = ""
     valign: Literal["top", "middle"] = "top"
     family_font: str = ""
+    header_valign: Literal["top", "middle", "bottom"] | None = None
+    name_valign: Literal["top", "middle"] | None = None
+    pad_y: float = PAD_Y
+    row_height: float = 0.0
 
     def has(self, name: str) -> bool:
         return any(person == name for person, _ in self.people)
@@ -174,7 +184,10 @@ def _draw_grid(c: canvas.Canvas, grid: Grid, top: float, page_size: tuple[float,
         max(MIN_CELL_WIDTH, max(_width(row[col], size) for row in matrix) + 2 * PAD_X)
         for col in range(n_cols)
     ]
-    heights = [max(cell.count("\n") + 1 for cell in row) * leading + 2 * PAD_Y for row in matrix]
+    heights = [
+        max(cell.count("\n") + 1 for cell in row) * leading + 2 * grid.pad_y for row in matrix
+    ]
+    heights = [heights[0]] + [max(height, grid.row_height) for height in heights[1:]]
     left = MARGIN
     right = left + sum(widths)
     if right > page_size[0] - MARGIN:
@@ -203,8 +216,14 @@ def _draw_grid(c: canvas.Canvas, grid: Grid, top: float, page_size: tuple[float,
 
     for r, row in enumerate(matrix):
         for col, cell in enumerate(row):
+            is_name = _is_name(grid, r, col)
+            valign = grid.valign
+            if r == 0 and grid.header_valign:
+                valign = grid.header_valign
+            elif is_name and grid.name_valign:
+                valign = grid.name_valign
             _draw_cell(
-                c, grid, cell, xs[col], bounds[r], heights[r], is_name=_is_name(grid, r, col)
+                c, grid, cell, xs[col], bounds[r], heights[r], is_name=is_name, valign=valign
             )
 
     if grid.rules in ("grid", "rows"):
@@ -234,14 +253,18 @@ def _is_name(grid: Grid, r: int, col: int) -> bool:
     return r == 0 and col > 0
 
 
-def _draw_cell(c, grid: Grid, cell: str, x: float, row_top: float, height: float, *, is_name):
+def _draw_cell(
+    c, grid: Grid, cell: str, x: float, row_top: float, height: float, *, is_name, valign
+):
     size = grid.font_size
     leading = size * 1.2
     lines = cell.split("\n")
-    first_baseline = row_top - PAD_Y - size * 0.8
-    if grid.valign == "middle":
-        block = len(lines) * leading
+    block = len(lines) * leading
+    first_baseline = row_top - grid.pad_y - size * 0.8
+    if valign == "middle":
         first_baseline = row_top - (height - block) / 2 - size * 0.8
+    if valign == "bottom":
+        first_baseline = row_top - height + grid.pad_y + block - size * 0.8
     for index, line in enumerate(lines):
         baseline = first_baseline - index * leading
         if is_name and grid.family_font:

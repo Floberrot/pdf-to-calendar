@@ -110,6 +110,28 @@ def _two_line_cells(i: int) -> tuple:
     return tuple(f"{7 + i}h-12h\n13h-{15 + i}h" if d < 5 else "Repos" for d in range(7))
 
 
+def _tight_export(**kwargs) -> Grid:
+    """Export de tableur serré (retour utilisateur : « Floran » donnait la
+    personne du dessus plus sa propre ligne coupée) : dates collées en bas
+    de leur case, horaires sur deux lignes collés en haut, « Prénom / NOM »
+    centré dans une case plus haute que son texte. Le texte des dates touche
+    presque celui de la première personne, et le NOM, plus bas que le
+    prénom, tombe sur la même ligne de texte que la 2e ligne d'horaires."""
+    people = tuple(
+        (" ".join(reversed(n.split())).replace(" ", "\n"), _two_line_cells(i))
+        for i, n in enumerate(TEAM)
+    )
+    return _rows(
+        LUN_14,
+        people=people,
+        header_valign="bottom",
+        name_valign="middle",
+        pad_y=1.0,
+        row_height=33.0,
+        **kwargs,
+    )
+
+
 CASES = [
     # --- Personnes en lignes, dates en colonnes : formats de date ---
     Case("semaine_classique", **_one(_rows(LUN_14))),
@@ -342,6 +364,18 @@ CASES = [
         ),
     ),
     Case(
+        "export_serre_prenom_seul_tape",
+        **_one(_tight_export(), target="Sophie\nMARTIN", typed="Sophie"),
+    ),
+    Case(
+        "export_serre_nom_complet_tape",
+        **_one(_tight_export(), target="Sophie\nMARTIN", typed="Sophie MARTIN"),
+    ),
+    Case(
+        "export_serre_premiere_personne",
+        **_one(_tight_export(), target="Jean\nDUPONT", typed="Jean"),
+    ),
+    Case(
         "homonymes_dans_le_meme_tableau",
         expect="nom_homonyme",
         **_one(
@@ -532,6 +566,8 @@ def _check_block(
     header = _words(page, block.header, touching=False)
     missing_dates = grid.date_tokens() - header
     assert not missing_dates, f"dates absentes de l'en-tête : {sorted(missing_dates)}"
+    leaked = grid.other_tokens(target) & _words(page, block.header, touching=True)
+    assert not leaked, f"d'autres personnes dans l'en-tête découpé : {sorted(leaked)}"
     name_zone = Rect(
         block.name.x0 - 1, block.name.top - 1, block.name.x1 + 1, block.name.bottom + 1
     )
