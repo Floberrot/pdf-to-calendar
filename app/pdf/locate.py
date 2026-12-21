@@ -18,12 +18,15 @@ charge : l'enrichir avant de toucher aux seuils ci-dessous.
 
 from __future__ import annotations
 
+import difflib
+import functools
 import re
 import statistics
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
+from pathlib import Path
 from typing import Literal, Protocol
 
 import pdfplumber
@@ -512,6 +515,21 @@ def _compact(text: str) -> str:
     return normalize(text).replace(" ", "")
 
 
+def _exact_spans(line: Sequence[_Word], target: str) -> Iterable[Sequence[_Word]]:
+    """Suites de mots consécutifs dont le texte, sans espaces, est exactement
+    `target`. Pas de limite fixe sur le nombre de mots : un nom aux lettres
+    espacées (« D U P O N T ») en compte autant que de lettres."""
+    for start in range(len(line)):
+        joined = ""
+        for end in range(start, len(line)):
+            joined += _compact(line[end].text)
+            if not target.startswith(joined):
+                break
+            if joined == target:
+                yield line[start : end + 1]
+                break
+
+
 def _search_name(pages: Sequence[_Page], candidate: str) -> list[_NameMatch]:
     target = _compact(candidate)
     if not target:
@@ -528,15 +546,40 @@ def _search_name(pages: Sequence[_Page], candidate: str) -> list[_NameMatch]:
         found = [
             _NameMatch(page.index, _bbox(span), _text(span))
             for line in lines
-            for span in _spans(line, max_length)
-            if _compact(_text(span)) == target
+            for span in _exact_spans(line, target)
         ]
         found += _stacked_matches(page, lines, target, max_length)
-        for match in found:
-            if not any(
-                m.page_index == match.page_index and _overlaps(m.rect, match.rect) for m in matches
+        _add_distinct(matches, found)
+    return matches
+
+
+def _add_distinct(matches: list[_NameMatch], found: Iterable[_NameMatch]) -> None:
+    for match in found:
+        if not any(
+            m.page_index == match.page_index and _overlaps(m.rect, match.rect) for m in matches
+        ):
+            matches.append(match)
+
+
+def _search_word(pages: Sequence[_Page], word: str) -> list[_NameMatch]:
+    """Un mot du nom tapé, pour le repli mot par mot : le mot entier, ou une
+    partie d'un mot composé du PDF (« DUPONT » dans « DUPONT-MARTIN »,
+    « Marie » dans « Marie-Claire »). Ce dernier cas désigne peut-être une
+    autre personne : l'appelant le fait vérifier (`upload._name_check`)."""
+    tokens = normalize(word).split()
+    matches = _search_name(pages, word)
+    if not tokens:
+        return matches
+    size = len(tokens)
+    for page in pages:
+        found = []
+        for w in page.words:
+            parts = normalize(w.text).split()
+            if len(parts) > size and any(
+                parts[i : i + size] == tokens for i in range(len(parts) - size + 1)
             ):
-                matches.append(match)
+                found.append(_NameMatch(page.index, _bbox([w]), w.text))
+        _add_distinct(matches, found)
     return matches
 
 
@@ -581,28 +624,33 @@ def find_name(pages: Sequence[_Page], candidates: list[str]) -> tuple[list[_Name
 
 
 @dataclass
-class _LineHits:
-    """Mots du nom tapé retrouvés sur une même ligne (voir `find_name_by_words`)."""
+class _CellHits:
+    """Mots du nom tapé retrouvés dans une même case (voir `find_name_by_words`)."""
 
     page_index: int
-    rect: Rect
+    cell: Rect
     matches: dict[str, _NameMatch]
 
-    def contains(self, match: _NameMatch) -> bool:
-        return self.page_index == match.page_index and (
-            _y_overlap(self.rect, match.rect.top, match.rect.bottom) > 0
-        )
-
     def text(self) -> str:
-        ordered = sorted(self.matches.values(), key=lambda m: m.rect.x0)
+        ordered = sorted(self.matches.values(), key=lambda m: (m.rect.top, m.rect.x0))
         return " ".join(m.text for m in ordered)
+
+
+def _same_cell(page: _Page, a: Rect, b: Rect) -> bool:
+    """Deux cases de nom qui n'en font qu'une : elles se chevauchent, ou l'une
+    est la suite de l'autre à la ligne (« DUPONT » puis « Jean » dessous)."""
+    if _overlaps(a, b):
+        return True
+    upper, lower = sorted((a, b), key=lambda r: r.top)
+    limit = StackedNameGapRatio * max(upper.height, page.text_height)
+    return -1 <= lower.top - upper.bottom <= limit and _x_overlap(lower, upper.x0, upper.x1) > 0
 
 
 def find_name_by_words(
     pages: Sequence[_Page], words: Sequence[str]
 ) -> tuple[_NameMatch, str] | LocateFailure:
     """Repli quand aucun candidat complet ne matche : chaque mot est cherché
-    seul, et la ligne où le plus de mots se retrouvent gagne.
+    seul, et la case du nom où le plus de mots se retrouvent gagne.
 
     Retour utilisateur : sur son planning, « Jean DUPONT » ne matchait jamais
     alors que « Jean » seul, oui. Si le nom de famille n'est pas lisible comme
@@ -610,29 +658,40 @@ def find_name_by_words(
     espacées... impossible à savoir d'ici), seul un repli sur les mots lisibles
     peut retrouver la ligne.
 
-    Garde-fou (risque n°1 : ne jamais choisir quelqu'un d'autre) : deux lignes
-    à égalité — « Jean » sur l'une, « DUPONT » sur l'autre — ne sont pas
-    départagées, on renvoie `nom_homonyme` avec les deux textes."""
+    Les mots sont regroupés par case du nom (`_name_cell`), pas par bande
+    horizontale de la page. Retour utilisateur : « ça prend mon nom et celui
+    d'un autre ». Dans un planning « une colonne par personne », tous les noms
+    sont sur la même ligne : « Jean » (Jean MARTIN) et « DUPONT » (Pierre
+    DUPONT) s'additionnaient comme s'ils étaient une seule personne, et la
+    découpe prenait les deux colonnes.
+
+    Garde-fou (risque n°1 : ne jamais choisir quelqu'un d'autre) : deux cases
+    à égalité — « Jean » dans l'une, « DUPONT » dans l'autre — ne sont pas
+    départagées, on renvoie `nom_homonyme` avec le texte des deux cases."""
     if len(words) < 2:
         return LocateFailure("nom_introuvable")
-    lines: list[_LineHits] = []
+    cells: list[_CellHits] = []
     for word in dict.fromkeys(words):
-        for match in _search_name(pages, word):
-            for line in lines:
-                if line.contains(match):
-                    line.matches.setdefault(word, match)
-                    line.rect = _bbox([line.rect, match.rect])
+        for match in _search_word(pages, word):
+            page = pages[match.page_index]
+            cell = _name_cell(page, match.rect)
+            for hits in cells:
+                if hits.page_index == match.page_index and _same_cell(page, hits.cell, cell):
+                    hits.matches.setdefault(word, match)
+                    hits.cell = _bbox([hits.cell, cell])
                     break
             else:
-                lines.append(_LineHits(match.page_index, match.rect, {word: match}))
-    if not lines:
+                cells.append(_CellHits(match.page_index, cell, {word: match}))
+    if not cells:
         return LocateFailure("nom_introuvable")
-    best_score = max(len(line.matches) for line in lines)
-    best = [line for line in lines if len(line.matches) == best_score]
+    best_score = max(len(hits.matches) for hits in cells)
+    best = [hits for hits in cells if len(hits.matches) == best_score]
     if len(best) > 1:
-        return LocateFailure("nom_homonyme", tuple(line.text() for line in best))
-    line = best[0]
-    return _NameMatch(line.page_index, line.rect, line.text()), " ".join(words)
+        texts = (_text_inside(pages[h.page_index], h.cell) or h.text() for h in best)
+        return LocateFailure("nom_homonyme", tuple(dict.fromkeys(texts)))
+    hits = best[0]
+    rect = _bbox(m.rect for m in hits.matches.values())
+    return _NameMatch(hits.page_index, rect, hits.text()), " ".join(words)
 
 
 # --- Bornes d'une ligne ou d'une colonne du tableau ---
@@ -952,6 +1011,21 @@ def _page_words(page) -> list[_Word]:
     ]
 
 
+def load_pages(pdf_path: str | Path) -> tuple[_Page, ...]:
+    """Pages analysées du PDF, gardées en mémoire pour les recherches
+    suivantes sur le même fichier (nom à préciser, liste des noms) : la
+    lecture par pdfplumber est l'étape la plus lente de la localisation."""
+    path = Path(pdf_path)
+    stat = path.stat()
+    return _load_pages(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=8)
+def _load_pages(pdf_path: str, mtime_ns: int, size: int) -> tuple[_Page, ...]:
+    with pdfplumber.open(pdf_path) as pdf:
+        return tuple(_analyze(i, page, _page_words(page)) for i, page in enumerate(pdf.pages))
+
+
 def locate(
     pdf_path: str, candidates: list[str], *, fallback_words: Sequence[str] = ()
 ) -> LocateResult | LocateFailure:
@@ -970,9 +1044,7 @@ def locate(
     deux tableaux de la même semaine (deux équipes), ce sont peut-être deux
     personnes — `nom_homonyme`.
     """
-    with pdfplumber.open(pdf_path) as pdf:
-        pages = [_analyze(i, page, _page_words(page)) for i, page in enumerate(pdf.pages)]
-
+    pages = load_pages(pdf_path)
     if _is_scanned(pages):
         return LocateFailure("pdf_scanne")
 
@@ -1018,3 +1090,171 @@ def _text_inside(page: _Page, rect: Rect) -> str:
     """Les mots d'une zone, dans l'ordre de lecture."""
     words = [w for w in page.words if _inside(w, rect, tolerance=1.0)]
     return " ".join(w.text for line in _group_lines(words) for w in line.words)
+
+
+# --- Noms présents dans le planning (choix dans une liste) ---
+
+# Civilités et mentions courantes devant un nom : ni un nom, ni un prénom.
+_CIVILITES = frozenset({"M", "MR", "MME", "MLLE", "MM", "DR", "NOM", "PRENOM", "AGENT"})
+
+
+def name_tokens(text: str) -> set[str]:
+    """Mots d'un nom, sans civilité ni chiffre (matricule)."""
+    return {
+        t
+        for t in normalize(text).split()
+        if t not in _CIVILITES and not any(c.isdigit() for c in t)
+    }
+
+
+def _is_name_like(text: str) -> bool:
+    tokens = name_tokens(text)
+    return any(len(t) >= 2 for t in tokens) and not all(_is_dateish(t) for t in tokens)
+
+
+def _clean_label(words: Iterable[_Word]) -> str:
+    kept = [w.text for w in words if not any(c.isdigit() for c in w.text) and normalize(w.text)]
+    return " ".join(kept).strip()
+
+
+def _row_labels(page: _Page, run: _Run, other_runs: Sequence[_Run]) -> list[str]:
+    """Une ligne par personne : le texte à gauche de la première date, sur
+    chaque ligne sous l'en-tête, jusqu'au tableau suivant ou un grand blanc."""
+    first_x = _first_date_left(page, run)
+    labels: list[str] = []
+    cells: list[Rect] = []
+    previous_bottom = run.rect.bottom
+    for line in page.lines:
+        if line.top <= run.rect.bottom + 0.5:
+            continue
+        if line.top - previous_bottom > 3 * page.text_height:
+            break
+        if any(
+            r.rect.top >= run.rect.bottom and _y_overlap(line, r.rect.top, r.rect.bottom) > 0
+            for r in other_runs
+        ):
+            break
+        if any(w.x0 < first_x - 0.5 < w.x1 for w in line.words):
+            # Texte à cheval sur la colonne des dates : légende ou pied de
+            # page sous le tableau, plus une ligne de personne.
+            break
+        previous_bottom = line.bottom
+        words = [w for w in line.words if w.x1 <= first_x - 0.5]
+        if not words:
+            continue
+        # Même règle que la découpe pour un nom sur deux lignes (« DUPONT »
+        # puis « Jean » dessous) : une seule case, un seul nom.
+        cell = _row_name_cell(page, _name_cell(page, _bbox(words)), run.rect.bottom)
+        if any(_overlaps(cell, seen) for seen in cells):
+            continue
+        cells.append(cell)
+        inside = [w for w in page.words if _inside(w, cell, tolerance=1.0)]
+        label = _clean_label(w for line in _group_lines(inside) for w in line.words)
+        if label:
+            labels.append(label)
+    return labels
+
+
+def _first_date_left(page: _Page, run: _Run) -> float:
+    """Bord gauche du libellé de la première date (« Lun » de « Lun 14 ») :
+    le numéro du jour n'en est souvent que la fin."""
+    anchor = run.anchors[0].word
+    left = anchor.x0
+    same_line = sorted(
+        (w for w in page.words if _same_line(w, anchor) and w.x1 <= anchor.x0 + 0.5),
+        key=lambda w: -w.x1,
+    )
+    for word in same_line:
+        if left - word.x1 > 2 * page.text_height or not _is_dateish(word.text):
+            break
+        left = word.x0
+    return left
+
+
+def _column_labels(page: _Page, run: _Run) -> list[str]:
+    """Une colonne par personne : les cases de la ligne des noms, juste
+    au-dessus de la première date, à droite de la colonne des dates."""
+    first = run.anchors[0].word
+    above = [
+        line
+        for line in page.lines
+        if line.bottom <= first.top + 0.5 and any(w.x0 >= run.rect.x1 - 0.5 for w in line.words)
+    ]
+    if not above:
+        return []
+    nearest = max(above, key=lambda line: line.bottom)
+    # La ligne juste au-dessus fait partie des noms s'ils sont sur deux lignes.
+    lines = [
+        line
+        for line in above
+        if line is nearest
+        or 0 <= nearest.top - line.bottom <= StackedNameGapRatio * page.text_height
+    ]
+    words = sorted(
+        (w for line in lines for w in line.words if w.x0 >= run.rect.x1 - 0.5), key=lambda w: w.x0
+    )
+    rules = [
+        r.x0 for r in page.v_rules if r.top <= nearest.top + 1 and r.bottom >= nearest.bottom - 1
+    ]
+    limit = CellWordGapRatio * page.text_height
+    cells: list[list[_Word]] = []
+    for word in words:
+        if cells:
+            right = max(w.x1 for w in cells[-1])
+            ruled = any(right - 0.5 < x < word.x0 + 0.5 for x in rules)
+            if word.x0 - right <= limit and not ruled:
+                cells[-1].append(word)
+                continue
+        cells.append([word])
+    labels = []
+    for cell in cells:
+        ordered = sorted(cell, key=lambda w: (w.top, w.x0))
+        label = _clean_label(ordered)
+        if label:
+            labels.append(label)
+    return labels
+
+
+def list_names(pdf_path: str | Path) -> list[str]:
+    """Les noms de personnes lus dans les tableaux datés du PDF, sans
+    doublon, dans l'ordre de lecture.
+
+    Demande utilisateur : « la recherche par nom/prénom ne fonctionne pas ».
+    Plutôt que de deviner l'orthographe exacte du planning, la personne
+    choisit son nom dans cette liste : le texte cliqué est celui du PDF,
+    il ne peut que matcher."""
+    names: list[str] = []
+    for page in load_pages(pdf_path):
+        for run in page.runs:
+            if run.orientation == "rows":
+                labels = _row_labels(page, run, [r for r in page.runs if r is not run])
+            else:
+                labels = _column_labels(page, run)
+            names += [label for label in labels if _is_name_like(label)]
+    return list(dict.fromkeys(names))
+
+
+def name_similarity(searched: str, name: str) -> float:
+    """Ressemblance entre le nom cherché et un nom du planning, de 0 à 1,
+    indépendante de l'ordre des mots, des accents et de la casse ; tolère
+    une faute de frappe (« Dupond » / « DUPONT »)."""
+    wanted, found = sorted(name_tokens(searched)), sorted(name_tokens(name))
+    if not wanted or not found:
+        return 0.0
+    whole = difflib.SequenceMatcher(None, "".join(wanted), "".join(found)).ratio()
+    per_word = statistics.mean(
+        max(difflib.SequenceMatcher(None, w, f).ratio() for f in found) for w in wanted
+    )
+    return max(whole, per_word)
+
+
+def suggest_names(names: Sequence[str], searched: Sequence[str], *, limit: int = 5) -> list[str]:
+    """Les noms du planning qui ressemblent le plus à l'un des noms cherchés
+    (profil, compte Google, nom tapé), du plus au moins ressemblant."""
+    scored = []
+    for name in names:
+        score = max((name_similarity(s, name) for s in searched if s), default=0.0)
+        if score >= 0.75:
+            scored.append((score, name))
+    scored.sort(key=lambda item: -item[0])
+    return [name for _, name in scored[:limit]]

@@ -1,0 +1,32 @@
+{# Noms lus dans le planning (locate.list_names), cliquables : le texte
+   envoyé est celui du PDF, il ne peut que matcher. Contexte : `upload_id`,
+   `reason`, `matches`, `suggestions`, `all_names`. Un formulaire par nom :
+   app.js désactive le bouton cliqué à l'envoi. #}
+{% macro choice(name, primary=false) %}
+<form class="name-choice" action="/upload/{{ upload_id }}/name" method="post" data-loading="{{ loading_message }}">
+  <input type="hidden" name="pdf_name" value="{{ name }}">
+  <button type="submit" class="{% if not primary %}button--secondary{% endif %}">{{ name }}</button>
+</form>
+{% endmacro %}
+{% if reason == "a_confirmer" %}
+<div class="name-choices">
+  <form class="name-choice" action="/upload/{{ upload_id }}/name" method="post" data-loading="{{ loading_message }}">
+    <input type="hidden" name="pdf_name" value="{{ matches[0] }}">
+    <button type="submit">Oui, c'est moi : {{ matches[0] }}</button>
+  </form>
+</div>
+{% endif %}
+{% if suggestions %}
+<p class="choice-title">{% if reason == "a_confirmer" %}Ou peut-être :{% else %}C'est peut-être toi :{% endif %}</p>
+<div class="name-choices">
+  {% for name in suggestions %}{{ choice(name, primary=(loop.first and reason != "a_confirmer")) }}{% endfor %}
+</div>
+{% endif %}
+{% if all_names %}
+<details class="all-names"{% if not suggestions and reason != "a_confirmer" %} open{% endif %}>
+  <summary>{% if suggestions %}Autres noms du planning{% else %}Choisis ton nom parmi ceux du planning{% endif %} ({{ all_names | length }})</summary>
+  <div class="name-choices">
+    {% for name in all_names %}{{ choice(name) }}{% endfor %}
+  </div>
+</details>
+{% endif %}

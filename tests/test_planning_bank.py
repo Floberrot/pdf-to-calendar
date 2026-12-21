@@ -31,7 +31,9 @@ from app.pdf.locate import (
     LocateResult,
     Rect,
     build_candidates,
+    list_names,
     locate,
+    name_tokens,
     normalize,
 )
 from tests.plannings import (
@@ -541,3 +543,20 @@ def _check_block(
         # modèle, même quand seule une partie du nom a été tapée.
         missing_name = grid.name_tokens(target) - zone
         assert not missing_name, f"nom pas entièrement couvert : {sorted(missing_name)}"
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
+def test_planning_bank_lists_the_target_name(case: Case, tmp_path):
+    """Sur l'écran « nom à préciser », la personne choisit son nom dans la
+    liste des noms du planning (`list_names`) : le sien doit y être, écrit
+    comme dans le PDF, sans les horaires ni les dates."""
+    if case.expect == "pas_de_dates":
+        pytest.skip("pas de tableau daté : pas de liste de noms")
+    pdf_path = tmp_path / f"{case.id}.pdf"
+    draw_planning(pdf_path, case.pages, page_size=case.page_size)
+    names = list_names(pdf_path)
+
+    wanted = name_tokens(case.target.replace("|", " "))
+    assert any(wanted <= name_tokens(name) for name in names), names
+    all_dates = set().union(*(grid.date_tokens() for grids in case.pages for grid in grids))
+    assert not any(set(name.split()) & all_dates - wanted for name in names), names

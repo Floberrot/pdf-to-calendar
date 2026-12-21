@@ -1042,3 +1042,118 @@ def test_ai_notice_single_model_mentions_no_fallback(client, monkeypatch):
 
     assert "(gemini-seul)" in response.text
     assert "repli" not in response.text
+
+
+def _build_named_planning_pdf(path, names: list[str]) -> None:
+    c = canvas.Canvas(str(path), pagesize=PAGE_SIZE)
+    top = PAGE_SIZE[1] - 60
+    for i, date_text in enumerate(["Lun 15", "Mar 16", "Mer 17", "Jeu 18", "Ven 19"]):
+        c.drawString(200 + i * 90, top, date_text)
+    y = top - 15
+    c.line(50, y, PAGE_SIZE[0] - 50, y)
+    for name in names:
+        y -= 30
+        c.drawString(50, y + 12, name)
+        c.drawString(200, y + 12, "9h-17h")
+        c.line(50, y, PAGE_SIZE[0] - 50, y)
+    c.showPage()
+    c.save()
+
+
+def test_upload_route_does_not_block_the_server():
+    """Demande utilisateur : « rendre l'appli plus rapide ». En `async def`,
+    la lecture du PDF et l'appel au modèle bloquaient tout le serveur (toutes
+    les personnes connectées) le temps d'un import : la route est synchrone,
+    donc exécutée par FastAPI dans un fil à part."""
+    import inspect
+
+    assert not inspect.iscoroutinefunction(upload_module.upload_pdf)
+
+
+def test_google_family_name_alone_in_someone_elses_cell_asks_for_confirmation(client, tmp_path):
+    """Retour utilisateur : « ça prenait le nom d'un autre ». Compte Google
+    « Jean DUPONT », planning avec « DUPONT Marie » seulement : le nom de
+    famille seul matche, mais c'est sans doute sa sœur. Rien n'est envoyé
+    au modèle ni enregistré au profil avant confirmation."""
+    email = "ami-confirmation@example.com"
+    _override_known_user(email, given_name="Jean", family_name="DUPONT")
+    called = []
+    app.dependency_overrides[get_extractor] = lambda: lambda image: called.append(1)
+    pdf_path = tmp_path / "planning.pdf"
+    _build_named_planning_pdf(pdf_path, ["MARTIN Sophie", "DUPONT Marie", "BERNARD Paul"])
+
+    response = _upload(client, pdf_path)
+
+    assert "Est-ce bien toi ?" in response.text
+    assert "Oui, c'est moi : DUPONT Marie" in response.text
+    assert called == []
+    assert get_pdf_name(email) is None
+
+
+def test_confirming_the_proposed_line_imports_it_and_saves_it(client, tmp_path):
+    email = "ami-confirmation-ok@example.com"
+    _override_known_user(email, given_name="Jean", family_name="DUPONT")
+    pdf_path = tmp_path / "planning.pdf"
+    _build_named_planning_pdf(pdf_path, ["MARTIN Sophie", "DUPONT Marie", "BERNARD Paul"])
+    upload_id = _upload_id_from(_upload(client, pdf_path).text, suffix="name")
+
+    response = client.post(f"/upload/{upload_id}/name", data={"pdf_name": "DUPONT Marie"})
+
+    assert "Ligne trouvée : <strong>DUPONT Marie</strong>" in response.text
+    assert "ne correspond pas exactement" not in response.text
+    assert get_pdf_name(email) == "DUPONT Marie"
+
+
+def test_google_name_with_initial_is_accepted_without_confirmation(client, tmp_path):
+    email = "ami-initiale@example.com"
+    _override_known_user(email, given_name="Jean", family_name="DUPONT")
+    pdf_path = tmp_path / "planning.pdf"
+    _build_named_planning_pdf(pdf_path, ["MARTIN Sophie", "DUPONT J.", "BERNARD Paul"])
+
+    response = _upload(client, pdf_path)
+
+    assert "Ligne trouvée : <strong>DUPONT J.</strong>" in response.text
+    assert "Est-ce bien toi" not in response.text
+
+
+def test_name_screen_lists_the_planning_names_closest_first(client, tmp_path):
+    """Demande utilisateur : « la recherche par nom/prénom ne fonctionne
+    pas ». Faute de frappe (« Dupond ») : la ligne n'est pas trouvée, mais
+    l'écran propose « DUPONT Jean » en premier, à choisir d'un clic, et tous
+    les autres noms du planning."""
+    _override_user(given_name="Jean", family_name="Dupond")
+    pdf_path = tmp_path / "planning.pdf"
+    _build_named_planning_pdf(pdf_path, ["MARTIN Sophie", "DUPONT Jean", "BERNARD Paul"])
+
+    response = _upload(client, pdf_path)
+
+    assert "C'est peut-être toi :" in response.text
+    suggestion = response.text.index('value="DUPONT Jean"')
+    assert suggestion < response.text.index('value="MARTIN Sophie"')
+    assert 'value="BERNARD Paul"' in response.text
+    assert "9h-17h" not in response.text
+
+
+def test_typed_name_found_inside_a_compound_name_warns_before_validation(client, tmp_path):
+    _override_user(given_name="Inconnue", family_name="PERSONNE")
+    pdf_path = tmp_path / "planning.pdf"
+    _build_named_planning_pdf(pdf_path, ["MARTIN Sophie", "DUPONT-MARTIN Jean", "BERNARD Paul"])
+    upload_id = _upload_id_from(_upload(client, pdf_path).text, suffix="name")
+
+    response = client.post(f"/upload/{upload_id}/name", data={"pdf_name": "Jean DUPONT"})
+
+    assert "« DUPONT-MARTIN Jean », ne correspond pas exactement" in response.text
+
+
+def test_first_name_alone_typed_by_the_person_is_not_flagged(client, tmp_path):
+    """« Sophie » tapé pour « MARTIN Sophie » : un choix de la personne."""
+    _override_user(given_name="Inconnue", family_name="PERSONNE")
+    pdf_path = tmp_path / "planning.pdf"
+    _build_named_planning_pdf(pdf_path, ["MARTIN Sophie", "DUPONT Jean"])
+    upload_id = _upload_id_from(_upload(client, pdf_path).text, suffix="name")
+
+    response = client.post(f"/upload/{upload_id}/name", data={"pdf_name": "Sophie"})
+
+    assert "Ligne trouvée : <strong>MARTIN Sophie</strong>" in response.text
+    assert "ne correspond pas exactement" not in response.text
+    assert "a été trouvé sur le planning, pas" not in response.text

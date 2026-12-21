@@ -168,6 +168,35 @@ button:hover,
   filter: brightness(1.08);
 }
 
+button.button--secondary {
+  background: var(--card-bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+}
+
+/* Noms du planning cliquables (écran « nom à préciser ») */
+.name-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.5rem 0 1rem;
+}
+
+.name-choice button {
+  font-size: 0.95rem;
+  padding: 0.5rem 0.9rem;
+}
+
+.choice-title {
+  margin: 1rem 0 0.25rem;
+  font-weight: 600;
+}
+
+.all-names summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+
 button:disabled {
   opacity: 0.6;
   cursor: not-allowed;
