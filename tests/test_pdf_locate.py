@@ -10,7 +10,7 @@ from pathlib import Path
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.pdfgen import canvas
 
-from app.pdf.locate import LocateFailure, LocateResult, build_candidates, locate
+from app.pdf.locate import LocateFailure, LocateResult, build_candidates, locate, normalize
 
 PAGE_SIZE = landscape(A4)
 LEFT = 50
@@ -284,7 +284,8 @@ def test_locate_word_fallback_refuses_words_found_on_two_different_lines(tmp_pat
 
     assert isinstance(result, LocateFailure)
     assert result.reason == "nom_homonyme"
-    assert set(result.matches) == {"Jean", "DUPONT"}
+    # Le texte entier des deux cases, pour que la personne reconnaisse la sienne.
+    assert set(result.matches) == {"Jean MARTIN", "Pierre DUPONT"}
 
 
 def test_locate_word_fallback_prefers_the_line_matching_most_words(tmp_path):
@@ -488,3 +489,56 @@ def test_first_name_only_in_tight_rows_without_rules_keeps_neighbours_out(tmp_pa
     line = _words_inside(pdf_path, result.blocks[0].line)
     assert "7h-15h" in line
     assert not {"8h-16h", "9h-17h", "MARTIN", "BERNARD"} & line
+
+
+def test_word_fallback_never_merges_two_people_of_a_columns_planning(tmp_path):
+    """Retour utilisateur : « ça prend mon nom et celui d'un autre ». Noms en
+    colonnes, tous sur la même ligne : « Jean » (Jean MARTIN) et « DUPONT »
+    (Pierre DUPONT) passaient pour une seule personne, et la découpe prenait
+    les deux colonnes. Ce sont deux cases : on ne tranche pas."""
+    from tests.plannings import Grid, draw_planning, hours, jour, week
+
+    names = ["Jean MARTIN", "Pierre DUPONT", "BERNARD Paul"]
+    people = tuple((name, hours(i, 7)) for i, name in enumerate(names))
+    dates = week(lambda d: f"{jour(d)} {d.day}")
+    pdf_path = tmp_path / "planning.pdf"
+    draw_planning(pdf_path, [[Grid(dates=dates, people=people, orientation="columns")]])
+
+    result = locate(
+        str(pdf_path),
+        candidates=build_candidates(pdf_name="Jean DUPONT", family_name="", given_name=""),
+        fallback_words=["Jean", "DUPONT"],
+    )
+
+    assert isinstance(result, LocateFailure)
+    assert result.reason == "nom_homonyme"
+    assert set(result.matches) == {"Jean MARTIN", "Pierre DUPONT"}
+
+
+def test_word_fallback_finds_a_compound_family_name(tmp_path):
+    """« Jean DUPONT » tapé, « DUPONT-MARTIN Jean » sur le planning : le nom
+    composé n'est pas le même mot, mais il contient « DUPONT »."""
+    pdf_path = tmp_path / "planning.pdf"
+    _build_planning_pdf(pdf_path, names=["MARTIN Sophie", "DUPONT-MARTIN Jean", "BERNARD Paul"])
+
+    result = locate(
+        str(pdf_path),
+        candidates=build_candidates(pdf_name="Jean DUPONT", family_name="", given_name=""),
+        fallback_words=["Jean", "DUPONT"],
+    )
+
+    assert isinstance(result, LocateResult)
+    assert result.name_text == "DUPONT-MARTIN Jean"
+
+
+def test_locate_matches_a_letter_spaced_name(tmp_path):
+    """Nom aux lettres espacées (mise en forme courante des en-têtes) :
+    pdfplumber en fait un mot par lettre, bien plus que l'ancienne limite de
+    mots par fenêtre."""
+    pdf_path = tmp_path / "planning.pdf"
+    _build_planning_pdf(pdf_path, names=["MARTIN Sophie", "D U P O N T  J e a n", "BERNARD Paul"])
+
+    result = locate(str(pdf_path), candidates=["DUPONT Jean"])
+
+    assert isinstance(result, LocateResult)
+    assert normalize(result.name_text).replace(" ", "") == "DUPONTJEAN"

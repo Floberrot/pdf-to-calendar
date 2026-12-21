@@ -1,10 +1,20 @@
 {% extends "base.html" %}
 {% block title %}Préciser le nom{% endblock %}
 {% block content %}
-{% if reason == "nom_homonyme" %}
+{% if reason == "a_confirmer" %}
+<h1>Est-ce bien toi ?</h1>
+<p>
+  En cherchant « {{ searched.name }} »{% if searched.source == "google" %} (ton compte Google){% endif %},
+  l'appli a trouvé la ligne <strong>{{ matches[0] }}</strong>, qui ne correspond
+  pas exactement. Pour ne pas importer le planning de quelqu'un d'autre,
+  confirme que c'est bien toi, ou choisis ton nom dans la liste.
+</p>
+{% include "_name_choices.html" %}
+{% elif reason == "nom_homonyme" %}
 <h1>{% if tried %}« {{ tried }} » désigne plusieurs lignes{% else %}Ton nom n'a pas été trouvé automatiquement{% endif %}</h1>
 <p>Plusieurs lignes correspondent : {{ matches | join(", ") }}. Tape une version
-plus précise (ex. « DUPONT J. » plutôt que « DUPONT »).</p>
+plus précise (ex. « DUPONT J. » plutôt que « DUPONT »), ou choisis ta ligne
+ci-dessous.</p>
 {% elif reason == "nom_introuvable" and tried %}
 <h1>« {{ tried }} » n'a pas été trouvé</h1>
 <p>Ce nom n'apparaît pas dans le PDF, ni en entier ni mot par mot. Tape-le
@@ -27,7 +37,9 @@ exactement comme il est écrit dedans.</p>
 <h1>Changer le nom recherché</h1>
 <p>Tape le nom tel qu'il apparaît dans le PDF, à l'endroit de ta ligne.</p>
 {% endif %}
+{% if reason != "a_confirmer" %}{% include "_name_choices.html" %}{% endif %}
 <form action="/upload/{{ upload_id }}/name" method="post" data-loading="{{ loading_message }}">
+  {% if suggestions or all_names or reason == "a_confirmer" %}<p class="choice-title">Ou tape-le :</p>{% endif %}
   <div class="field">
     <input type="text" name="pdf_name" value="{{ tried or '' }}" placeholder="{% if user.given_name %}ex. {{ user.given_name }}{% if user.family_name %} ou {{ user.family_name }} {{ user.given_name }}{% endif %}{% else %}ex. Jean ou DUPONT Jean{% endif %}" required autofocus aria-label="Nom tel qu'il est écrit sur le planning">
   </div>

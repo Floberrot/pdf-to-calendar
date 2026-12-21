@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -37,8 +38,16 @@ from app.db import get_last_crop, get_pdf_name, set_last_crop, set_pdf_name
 from app.llm import ExtractError, ModelUnavailableError, RateLimitError, extract
 from app.log import log
 from app.pdf.crop import compose_crop, crop_manual, redact_name
-from app.pdf.locate import LocateResult, build_candidates, locate, normalize
-from app.pdf.render import render_pages
+from app.pdf.locate import (
+    LocateFailure,
+    LocateResult,
+    build_candidates,
+    list_names,
+    locate,
+    name_tokens,
+    suggest_names,
+)
+from app.pdf.render import page_count, render_pages
 from app.preview import JOURS_COURTS, format_duree, resume, semaines
 from app.settings import settings
 from app.validate import Creneau, ValidatedExtraction, ValidationError, validate
@@ -173,15 +182,76 @@ def _save_pdf_name_if_new(user: CurrentUser, candidate_used: str) -> str | None:
     return candidate_used
 
 
-def _is_partial_match(result: LocateResult) -> bool:
-    """Repli mot par mot (`locate.find_name_by_words`) : seule une partie du
-    nom cherché a été retrouvée, ex. « Jean » pour « Jean DUPONT ». Pas faux en
-    soi (nom de famille illisible dans le PDF), mais c'est aussi ce qui se
-    passerait si la personne n'était pas sur ce planning et qu'un homonyme de
-    prénom l'était : à faire vérifier avant de valider."""
-    found = set(normalize(result.matched_text).split())
-    wanted = set(normalize(result.candidate_used).split())
-    return found < wanted
+def _name_check(result: LocateResult, *, google_name: str | None = None) -> str | None:
+    """La case trouvée correspond-elle vraiment au nom cherché ?
+
+    - « partiel » : seule une partie du nom a été retrouvée (repli mot par
+      mot), ex. « Jean » pour « Jean DUPONT ». Pas faux en soi (nom de famille
+      illisible dans le PDF), mais c'est aussi ce qui se passerait si la
+      personne n'était pas sur ce planning et qu'un homonyme de prénom l'était.
+    - « different » : tout le nom cherché est là, mais la case contient
+      d'autres mots, ex. « DUPONT Marie » ou « DUPONT-MARTIN Jean » pour
+      « Jean DUPONT ». Retour utilisateur : « ça prenait le nom d'un autre ».
+
+    `google_name` : sur la détection automatique, le prénom et le nom du
+    compte Google, dont les mots ne comptent pas comme « autres » (cherché
+    « DUPONT », trouvé « DUPONT Jean » : c'est bien Jean DUPONT). Un nom tapé
+    d'un seul mot (« Florian » pour « BERROT Florian ») est un choix de la
+    personne : pas de vérification de plus."""
+    wanted = name_tokens(result.candidate_used)
+    found = name_tokens(result.name_text or result.matched_text)
+    if wanted - found:
+        return "partiel"
+    known = wanted | (name_tokens(google_name) if google_name else set())
+    extra = {token for token in found - known if len(token) > 1}
+    if extra and (google_name is not None or len(wanted) >= 2):
+        return "different"
+    return None
+
+
+def _searched_names(user: CurrentUser, typed: str | None = None) -> list[str]:
+    """Noms auxquels comparer ceux du planning pour les suggestions."""
+    names = [typed or "", get_pdf_name(user.email) or "", f"{user.given_name} {user.family_name}"]
+    return [name.strip() for name in names if name and name.strip()]
+
+
+def _name_screen(
+    request: Request,
+    user: CurrentUser,
+    upload_id: str,
+    pdf_path: Path,
+    *,
+    reason: str | None,
+    matches: tuple[str, ...] = (),
+    tried: str | None = None,
+    searched=None,
+):
+    """Écran « nom à préciser », avec les noms lus dans le planning : la
+    personne clique sur le sien plutôt que de deviner son orthographe."""
+    try:
+        names = list_names(pdf_path)
+    except Exception:  # fichier utilisateur non fiable : liste facultative
+        logger.exception("Liste des noms illisible")
+        names = []
+    suggestions = suggest_names(names, _searched_names(user, tried))
+    if reason == "a_confirmer":
+        suggestions = [name for name in suggestions if name not in matches]
+    return templates.TemplateResponse(
+        request,
+        "upload_name.html",
+        {
+            "user": user,
+            "upload_id": upload_id,
+            "reason": reason,
+            "matches": matches,
+            "tried": tried,
+            "searched": searched,
+            "suggestions": suggestions,
+            "all_names": [
+                name for name in names if name not in suggestions and name not in matches
+            ],
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -263,11 +333,12 @@ def _render_preview(
     existing_events: list[ExistingEventView] | None,
     sync_error: str | None = None,
     wanted_text: str | None = None,
+    name_check: str | None = None,
     profile_saved: str | None = None,
     retry_analysis: bool = False,
 ):
-    """`wanted_text` : le nom cherché, quand seule une partie a été retrouvée
-    (`_is_partial_match`) ; `profile_saved` : le nom tout juste enregistré au
+    """`wanted_text` : le nom cherché, quand la case trouvée ne lui
+    correspond pas exactement (`name_check`, voir `_name_check`) ; `profile_saved` : le nom tout juste enregistré au
     profil après un « changer le nom » réussi ; `retry_analysis` : proposer
     de relancer le modèle sur la même image (`RETRYABLE_REASONS`)."""
     return templates.TemplateResponse(
@@ -282,6 +353,7 @@ def _render_preview(
             "existing_events": existing_events,
             "sync_error": sync_error,
             "wanted_text": wanted_text,
+            "name_check": name_check,
             "profile_saved": profile_saved,
             "retry_analysis": retry_analysis,
             # Vue par semaine et résumé (app/preview.py) : lisible même pour
@@ -331,6 +403,7 @@ def _build_preview(
     extractor: Callable[..., dict],
     calendar_lister: Callable[..., list[ExistingEvent]],
     wanted_text: str | None = None,
+    name_check: str | None = None,
     profile_saved: str | None = None,
 ):
     """Appelle le modèle puis la validation locale (plan, sections 5C/5D).
@@ -350,7 +423,10 @@ def _build_preview(
     (`retry_analysis`)."""
     (upload_dir / MODEL_IMAGE_NAME).write_bytes(model_image)
     (upload_dir / PREVIEW_CONTEXT_NAME).write_text(
-        json.dumps({"matched_text": matched_text, "wanted_text": wanted_text}), encoding="utf-8"
+        json.dumps(
+            {"matched_text": matched_text, "wanted_text": wanted_text, "name_check": name_check}
+        ),
+        encoding="utf-8",
     )
     try:
         raw = extractor(model_image)
@@ -380,6 +456,7 @@ def _build_preview(
             error_message=ERROR_MESSAGES[extraction.reason],
             existing_events=None,
             wanted_text=wanted_text,
+            name_check=name_check,
             profile_saved=profile_saved,
             retry_analysis=extraction.reason in RETRYABLE_REASONS,
         )
@@ -397,6 +474,7 @@ def _build_preview(
         error_message=None,
         existing_events=existing_events,
         wanted_text=wanted_text,
+        name_check=name_check,
         profile_saved=profile_saved,
     )
 
@@ -410,6 +488,7 @@ def _result_response(
     *,
     extractor: Callable[..., dict],
     calendar_lister: Callable[..., list[ExistingEvent]],
+    name_check: str | None = None,
     profile_saved: str | None = None,
 ):
     pages = _page_paths(upload_dir)
@@ -431,20 +510,25 @@ def _result_response(
         matched_text=result.name_text or result.matched_text,
         extractor=extractor,
         calendar_lister=calendar_lister,
-        wanted_text=result.candidate_used if _is_partial_match(result) else None,
+        wanted_text=result.candidate_used if name_check else None,
+        name_check=name_check,
         profile_saved=profile_saved,
     )
 
 
 @router.post("")
-async def upload_pdf(
+def upload_pdf(
     request: Request,
     user: Annotated[CurrentUser, Depends(require_user)],
     file: Annotated[UploadFile, File()],
     extractor: Annotated[Callable[..., dict], Depends(get_extractor)],
     calendar_lister: Annotated[Callable[..., list[ExistingEvent]], Depends(get_calendar_lister)],
 ):
-    content = await file.read()
+    """Route synchrone, exécutée par FastAPI dans un fil à part : la lecture
+    du PDF et l'appel au modèle (jusqu'à plusieurs dizaines de secondes)
+    bloquaient sinon tout le serveur, pour toutes les personnes connectées,
+    le temps d'un import."""
+    content = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(content) > MAX_UPLOAD_BYTES:
         return _upload_page(request, user, "Le fichier dépasse 10 Mo.")
 
@@ -455,23 +539,55 @@ async def upload_pdf(
     pdf_path.write_bytes(content)
 
     try:
-        pages = render_pages(pdf_path, upload_dir / "pages")
+        too_long = page_count(pdf_path) > MAX_PAGES
     except Exception:  # noqa: BLE001 - fichier utilisateur non fiable, type d'erreur non garanti
         shutil.rmtree(upload_dir, ignore_errors=True)
         return _upload_page(request, user, "PDF illisible.")
-
-    if len(pages) > MAX_PAGES:
+    if too_long:
         shutil.rmtree(upload_dir, ignore_errors=True)
         return _upload_page(request, user, "Le PDF dépasse 10 pages.")
 
+    # Rendu des pages en image et recherche du nom en parallèle : deux
+    # bibliothèques distinctes (pdfium, pdfplumber), indépendantes.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        rendering = pool.submit(render_pages, pdf_path, upload_dir / "pages")
+        try:
+            result = _run_locate(user, pdf_path)
+        except Exception:  # PDF lisible par pdfium mais pas par pdfplumber
+            logger.exception("Recherche du nom en echec")
+            result = LocateFailure("pas_de_dates")
+        try:
+            rendering.result()
+        except Exception:  # noqa: BLE001 - fichier utilisateur non fiable
+            shutil.rmtree(upload_dir, ignore_errors=True)
+            return _upload_page(request, user, "PDF illisible.")
+
     searched = search_name_for(user)
-    result = _run_locate(user, pdf_path)
+    automatic = not get_pdf_name(user.email)
 
     if isinstance(result, LocateResult):
+        check = _name_check(
+            result,
+            google_name=f"{user.given_name} {user.family_name}" if automatic else None,
+        )
+        if automatic and check:
+            # Nom du compte Google trouvé seulement en partie (« DUPONT »
+            # seul, dans « DUPONT Marie ») : peut-être quelqu'un d'autre.
+            # Rien n'est envoyé au modèle ni enregistré tant que la personne
+            # n'a pas confirmé que c'est elle.
+            return _name_screen(
+                request,
+                user,
+                upload_id,
+                pdf_path,
+                reason="a_confirmer",
+                matches=(result.name_text or result.matched_text,),
+                searched=searched,
+            )
         # Première réussite depuis le compte Google : le nom qui a marché
         # (ex. « DUPONT J ») rejoint le profil ; un nom déjà enregistré n'est
         # jamais réécrit sans que la personne le tape.
-        if not get_pdf_name(user.email):
+        if automatic:
             set_pdf_name(user.email, result.candidate_used)
         return _result_response(
             request,
@@ -481,20 +597,18 @@ async def upload_pdf(
             result,
             extractor=extractor,
             calendar_lister=calendar_lister,
+            name_check=check,
         )
 
     if result.reason in NAME_RETRY_REASONS:
-        return templates.TemplateResponse(
+        return _name_screen(
             request,
-            "upload_name.html",
-            {
-                "user": user,
-                "upload_id": upload_id,
-                "reason": result.reason,
-                "matches": result.matches,
-                "tried": None,
-                "searched": searched,
-            },
+            user,
+            upload_id,
+            pdf_path,
+            reason=result.reason,
+            matches=result.matches,
+            searched=searched,
         )
 
     return RedirectResponse(url=f"/upload/{upload_id}/manual", status_code=303)
@@ -506,18 +620,14 @@ def name_form(
     user: Annotated[CurrentUser, Depends(require_user)],
     upload_id: str,
 ):
-    _upload_dir(request, upload_id)  # 404 si l'import n'existe pas/plus
-    return templates.TemplateResponse(
+    upload_dir = _upload_dir(request, upload_id)  # 404 si l'import n'existe pas/plus
+    return _name_screen(
         request,
-        "upload_name.html",
-        {
-            "user": user,
-            "upload_id": upload_id,
-            "reason": None,
-            "matches": (),
-            "tried": None,
-            "searched": search_name_for(user),
-        },
+        user,
+        upload_id,
+        upload_dir / "source.pdf",
+        reason=None,
+        searched=search_name_for(user),
     )
 
 
@@ -545,6 +655,7 @@ def retry_with_name(
             result,
             extractor=extractor,
             calendar_lister=calendar_lister,
+            name_check=_name_check(result),
             profile_saved=_save_pdf_name_if_new(user, result.candidate_used),
         )
 
@@ -552,17 +663,14 @@ def retry_with_name(
         # Réafficher le motif plutôt que de renvoyer au recadrage manuel sans
         # explication (retour utilisateur : « ça me demande le recadrage ») ;
         # le lien vers le recadrage reste sur cet écran.
-        return templates.TemplateResponse(
+        return _name_screen(
             request,
-            "upload_name.html",
-            {
-                "user": user,
-                "upload_id": upload_id,
-                "reason": result.reason,
-                "matches": result.matches,
-                "tried": pdf_name,
-                "searched": None,
-            },
+            user,
+            upload_id,
+            pdf_path,
+            reason=result.reason,
+            matches=result.matches,
+            tried=pdf_name,
         )
 
     return RedirectResponse(url=f"/upload/{upload_id}/manual", status_code=303)
@@ -656,6 +764,7 @@ def reanalyse(
         image_path.read_bytes(),
         matched_text=context.get("matched_text"),
         wanted_text=context.get("wanted_text"),
+        name_check=context.get("name_check"),
         extractor=extractor,
         calendar_lister=calendar_lister,
     )
