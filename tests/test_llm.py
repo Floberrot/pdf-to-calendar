@@ -248,15 +248,20 @@ def test_extract_falls_back_to_next_model_on_quota_exhausted(monkeypatch):
     assert client.calls == ["premier", "second"]
 
 
-def test_extract_falls_back_after_server_error_retries_exhausted(monkeypatch):
-    monkeypatch.setattr("app.llm.time.sleep", lambda seconds: None)
+def test_extract_falls_back_at_once_when_a_model_is_saturated(monkeypatch):
+    """Demande utilisateur : « rendre l'appli beaucoup plus rapide ». Un
+    modèle saturé (5xx) ne fait plus attendre 20 s avant d'essayer le
+    suivant : le suivant est appelé tout de suite, sans aucune pause."""
+    waits: list[float] = []
+    monkeypatch.setattr("app.llm.time.sleep", waits.append)
     _with_models(monkeypatch, "premier", "second")
     client = _ChainClient({"premier": _server_error(), "second": json.dumps(PAYLOAD)})
 
     result = extract(b"fake-png-bytes", client=client)
 
     assert result == PAYLOAD
-    assert client.calls == ["premier"] * MAX_ATTEMPTS + ["second"]
+    assert client.calls == ["premier", "second"]
+    assert waits == []
 
 
 def test_extract_raises_rate_limit_error_when_every_model_is_exhausted(monkeypatch):
@@ -330,7 +335,8 @@ def test_extract_saturated_and_retired_models_raise_model_unavailable_error(monk
     assert not isinstance(exc_info.value, RateLimitError)
     assert "sature" in str(exc_info.value)
     assert "retire" in str(exc_info.value)
-    assert client.calls == ["sature"] * MAX_ATTEMPTS + ["retire"]
+    # Le modèle retiré n'est essayé qu'une fois ; le saturé, à chaque tour.
+    assert client.calls == ["sature", "retire"] + ["sature"] * (MAX_ATTEMPTS - 1)
 
 
 def test_extract_waits_longer_before_the_last_retry(monkeypatch):
@@ -380,3 +386,93 @@ def test_health_check_tests_every_model_without_fallback(monkeypatch):
     assert "NOT_FOUND" in results[1].detail
     assert "RESOURCE_EXHAUSTED" in results[2].detail
     assert client.calls == ["premier", "gemini-faux", "troisieme"]
+
+
+def test_extract_retries_every_saturated_model_after_each_pause(monkeypatch):
+    """Tous saturés : un tour complet des modèles, une pause, un autre tour…
+    Un quota (429) n'est jamais réessayé dans le même dépôt."""
+    waits: list[float] = []
+    monkeypatch.setattr("app.llm.time.sleep", waits.append)
+    _with_models(monkeypatch, "premier", "quota", "second")
+    client = _ChainClient(
+        {"premier": _server_error(), "quota": _quota_error(), "second": _server_error()}
+    )
+
+    with pytest.raises(ModelUnavailableError):
+        extract(b"fake-png-bytes", client=client)
+
+    assert client.calls == ["premier", "quota", "second"] + ["premier", "second"] * (
+        MAX_ATTEMPTS - 1
+    )
+    assert waits == list(RETRY_DELAYS_SECONDS)
+
+
+class _RecordingClient(_ChainClient):
+    def __init__(self, behaviours):
+        super().__init__(behaviours)
+        self.configs: list = []
+
+    def generate_content(self, **kwargs):
+        self.configs.append(kwargs["config"])
+        return super().generate_content(**kwargs)
+
+
+def test_extract_asks_for_a_low_thinking_level(monkeypatch):
+    """La réflexion « medium » par défaut des modèles Flash est ce qui coûte
+    le plus de temps de réponse : « low » suffit pour lire un tableau."""
+    _with_models(monkeypatch, "seul")
+    client = _RecordingClient({"seul": json.dumps(PAYLOAD)})
+
+    extract(b"fake-png-bytes", client=client)
+
+    assert client.configs[0].thinking_config.thinking_level.value == "LOW"
+
+
+def test_extract_retries_without_thinking_when_a_model_rejects_it(monkeypatch):
+    _with_models(monkeypatch, "ancien-modele")
+    monkeypatch.setattr("app.llm._NO_THINKING", set())
+    answers = iter(
+        [
+            RuntimeError("400 INVALID_ARGUMENT. Thinking level is not supported for this model."),
+            json.dumps(PAYLOAD),
+        ]
+    )
+
+    class _Client(_RecordingClient):
+        def generate_content(self, **kwargs):
+            self.configs.append(kwargs["config"])
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return _FakeResponse(answer)
+
+    client = _Client({})
+
+    assert extract(b"fake-png-bytes", client=client) == PAYLOAD
+    assert client.configs[0].thinking_config is not None
+    assert client.configs[1].thinking_config is None
+
+
+def test_extract_without_thinking_setting_leaves_google_default(monkeypatch):
+    monkeypatch.setattr(
+        "app.llm.settings",
+        dataclasses.replace(settings, llm_models=("seul",), llm_thinking_level=None),
+    )
+    client = _RecordingClient({"seul": json.dumps(PAYLOAD)})
+
+    extract(b"fake-png-bytes", client=client)
+
+    assert client.configs[0].thinking_config is None
+
+
+def test_extract_timeout_moves_on_to_the_next_model(monkeypatch):
+    """Requête bloquée chez Google : le délai maximal (LLM_TIMEOUT_SECONDS)
+    la coupe, et elle compte comme une saturation, pas une image illisible."""
+    import httpx
+
+    monkeypatch.setattr("app.llm.time.sleep", lambda seconds: None)
+    _with_models(monkeypatch, "lent", "second")
+    client = _ChainClient({"lent": httpx.ReadTimeout("timed out"), "second": json.dumps(PAYLOAD)})
+
+    assert extract(b"fake-png-bytes", client=client) == PAYLOAD
+    assert client.calls == ["lent", "second"]

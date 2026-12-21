@@ -7,6 +7,7 @@ pouvoir changer de fournisseur sans toucher aux appelants.
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import logging
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+import httpx
 from google import genai
 from google.genai import types
 from google.genai.errors import ServerError
@@ -24,8 +26,11 @@ from app.settings import settings
 
 logger = logging.getLogger("app")
 
-# Pauses entre deux tentatives sur un même modèle saturé (5xx) : un pic de
-# demande dure souvent plus de quelques secondes, la dernière attend donc plus.
+# Pauses avant de refaire un tour des modèles saturés (5xx). Un tour essaie
+# d'abord tous les modèles de LLM_MODELS sans attendre : un modèle saturé
+# n'empêche plus d'interroger tout de suite le suivant (avant, 20 s de pause
+# par modèle saturé avant de passer au suivant). Un pic de demande dure
+# souvent plus de quelques secondes, la dernière pause est donc plus longue.
 RETRY_DELAYS_SECONDS = (5, 15)
 MAX_ATTEMPTS = len(RETRY_DELAYS_SECONDS) + 1
 
@@ -95,6 +100,12 @@ class _ModelUnavailable(Exception):
         self.rate_limited = rate_limited
         self.not_found = not_found
 
+    @property
+    def transient(self) -> bool:
+        """Saturation passagère (5xx, délai dépassé) : un nouvel essai sur ce
+        même modèle, un peu plus tard, peut marcher. Pas un quota ni un 404."""
+        return not self.rate_limited and not self.not_found
+
 
 class _GenerateContent(Protocol):
     def generate_content(self, **kwargs: Any) -> Any: ...
@@ -122,83 +133,130 @@ def _is_model_not_found(message: str) -> bool:
     return message.startswith("404") or "NOT_FOUND" in message
 
 
+def _is_thinking_rejected(message: str) -> bool:
+    """400 sur le réglage de réflexion : ce modèle ne connaît pas
+    `thinking_level` (ancien modèle) ou pas ce niveau-là."""
+    lowered = message.lower()
+    return ("400" in message or "INVALID_ARGUMENT" in message) and "thinking" in lowered
+
+
+def _is_timeout(exc: Exception) -> bool:
+    return isinstance(exc, (httpx.TimeoutException, TimeoutError)) or "timed out" in str(exc)
+
+
+# Modèles qui ont refusé `thinking_level` : appelés sans, le temps du process.
+_NO_THINKING: set[str] = set()
+
+
+def _config(model: str) -> types.GenerateContentConfig:
+    """Réflexion au niveau `LLM_THINKING_LEVEL` (« low » par défaut) : lire
+    un tableau n'a pas besoin d'un long raisonnement, et c'est ce qui coûte
+    le plus de temps de réponse sur les modèles Flash (niveau « medium » par
+    défaut chez Google)."""
+    thinking = None
+    if settings.llm_thinking_level and model not in _NO_THINKING:
+        thinking = types.ThinkingConfig(thinking_level=settings.llm_thinking_level)
+    return types.GenerateContentConfig(
+        temperature=0,
+        response_mime_type="application/json",
+        thinking_config=thinking,
+    )
+
+
 def _call_one_model(model: str, contents: list[Any], *, client: _Client) -> dict:
-    """Appelle un modèle, renvoie le JSON de la réponse.
+    """Un seul appel à un modèle, renvoie le JSON de la réponse.
 
-    Un `ServerError` (5xx, ex. « experiencing high demand ») déclenche un
-    réessai : Google indique explicitement que ces pics sont temporaires.
-    Le SDK réessaie déjà une fois en interne ; ça ne suffit pas toujours.
-    Un 5xx persistant, un quota dépassé (429) ou un modèle introuvable (404)
-    lèvent `_ModelUnavailable` : inutile d'insister sur ce modèle, mais un
-    autre peut répondre.
+    Un `ServerError` (5xx, ex. « experiencing high demand »), un délai
+    dépassé, un quota (429) ou un modèle introuvable (404) lèvent
+    `_ModelUnavailable` : c'est `_call_model` qui décide de passer au modèle
+    suivant ou de réessayer plus tard. Un modèle qui refuse le réglage de
+    réflexion est rappelé aussitôt sans lui.
     """
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    temperature=0,
-                    response_mime_type="application/json",
-                ),
-            )
-            return json.loads(response.text)
-        except ServerError as exc:
-            if attempt == MAX_ATTEMPTS:
-                raise _ModelUnavailable(_redact(str(exc)), rate_limited=False) from exc
-            time.sleep(RETRY_DELAYS_SECONDS[attempt - 1])
-        except Exception as exc:
-            message = _redact(str(exc))
-            if _is_rate_limit(message):
-                raise _ModelUnavailable(message, rate_limited=True) from exc
-            if _is_model_not_found(message):
-                raise _ModelUnavailable(message, rate_limited=False, not_found=True) from exc
-            raise ExtractError(f"Appel au modèle échoué : {message}") from exc
-
-    raise ExtractError("Appel au modèle échoué : aucune tentative effectuée")
+    try:
+        response = client.models.generate_content(
+            model=model, contents=contents, config=_config(model)
+        )
+        return json.loads(response.text)
+    except ServerError as exc:
+        raise _ModelUnavailable(_redact(str(exc)), rate_limited=False) from exc
+    except Exception as exc:
+        message = _redact(str(exc))
+        if _is_rate_limit(message):
+            raise _ModelUnavailable(message, rate_limited=True) from exc
+        if _is_model_not_found(message):
+            raise _ModelUnavailable(message, rate_limited=False, not_found=True) from exc
+        if _is_timeout(exc):
+            raise _ModelUnavailable(f"délai dépassé : {message}", rate_limited=False) from exc
+        if _is_thinking_rejected(message) and model not in _NO_THINKING:
+            logger.warning("Modèle %s : réglage de réflexion refusé, rappel sans", model)
+            _NO_THINKING.add(model)
+            return _call_one_model(model, contents, client=client)
+        raise ExtractError(f"Appel au modèle échoué : {message}") from exc
 
 
 def _call_model(contents: list[Any], *, client: _Client) -> dict:
     """Essaie chaque modèle de `settings.llm_models` dans l'ordre, passe au
-    suivant dès que l'un est saturé (quota 429, ou 5xx persistant) ou
-    introuvable (404, nom faux dans LLM_MODELS).
+    suivant dès que l'un est saturé (quota 429, 5xx) ou introuvable (404,
+    nom faux dans LLM_MODELS).
 
     Retour utilisateur : « le modèle plante car trop de demandes ». Les quotas
     du tier gratuit sont comptés par modèle : quand le premier est à sec, le
-    suivant a encore les siens. Toute autre erreur (clé invalide, requête
-    refusée, JSON illisible) remonte tout de suite sans changer de modèle :
-    elle n'a rien à voir avec un modèle en particulier et se reproduirait à
+    suivant a encore les siens. Les modèles saturés (5xx) sont réessayés,
+    tous ensemble, après chaque pause de `RETRY_DELAYS_SECONDS` ; un quota ou
+    un 404 ne le sont pas. Toute autre erreur (clé invalide, requête refusée,
+    JSON illisible) remonte tout de suite sans changer de modèle : elle n'a
+    rien à voir avec un modèle en particulier et se reproduirait à
     l'identique sur les suivants.
     """
-    failures: list[str] = []
-    only_rate_limits = True
-    for model in settings.llm_models:
-        try:
-            data = _call_one_model(model, contents, client=client)
-        except _ModelUnavailable as exc:
-            failures.append(f"{model} : {exc}")
-            only_rate_limits = only_rate_limits and exc.rate_limited
-            if exc.not_found:
-                logger.warning(
-                    "Modèle %s introuvable chez Google (nom faux ou modèle retiré) : "
-                    "le retirer de LLM_MODELS. %s",
-                    model,
-                    exc,
-                )
-            else:
-                logger.warning("Modèle %s indisponible : %s", model, exc)
-            continue
-        if failures:
-            logger.info("Réponse obtenue du modèle de repli %s", model)
-        return data
+    failures: dict[str, _ModelUnavailable] = {}
+    remaining = list(settings.llm_models)
+    for delay in (0, *RETRY_DELAYS_SECONDS):
+        if delay:
+            time.sleep(delay)
+        saturated = []
+        for model in remaining:
+            try:
+                data = _call_one_model(model, contents, client=client)
+            except _ModelUnavailable as exc:
+                failures[model] = exc
+                if exc.not_found:
+                    logger.warning(
+                        "Modèle %s introuvable chez Google (nom faux ou modèle retiré) : "
+                        "le retirer de LLM_MODELS. %s",
+                        model,
+                        exc,
+                    )
+                else:
+                    logger.warning("Modèle %s indisponible : %s", model, exc)
+                if exc.transient:
+                    saturated.append(model)
+                continue
+            if failures:
+                logger.info("Réponse obtenue du modèle de repli %s", model)
+            return data
+        remaining = saturated
+        if not remaining:
+            break
 
-    detail = " ; ".join(failures)
+    only_rate_limits = all(exc.rate_limited for exc in failures.values())
+    detail = " ; ".join(f"{model} : {exc}" for model, exc in failures.items())
     several = len(failures) > 1
     if only_rate_limits:
         prefix = "Quota atteint sur tous les modèles" if several else "Quota du modèle atteint"
         raise RateLimitError(f"{prefix} : {detail}")
     prefix = "Appel échoué sur tous les modèles" if several else "Appel au modèle échoué"
     raise ModelUnavailableError(f"{prefix} : {detail}")
+
+
+@functools.cache
+def _default_client() -> genai.Client:
+    """Un seul client pour la vie du process (connexions HTTP réutilisées),
+    avec un délai maximal par appel : sans lui, une requête bloquée chez
+    Google laissait la personne devant « Analyse en cours… » indéfiniment."""
+    return genai.Client(
+        api_key=settings.llm_api_key,
+        http_options=types.HttpOptions(timeout=settings.llm_timeout_seconds * 1000),
+    )
 
 
 def extract(image_png: bytes, *, client: _Client | None = None) -> dict:
@@ -209,7 +267,7 @@ def extract(image_png: bytes, *, client: _Client | None = None) -> dict:
     """
     prompt = _PROMPT_TEMPLATE.format(today=datetime.now(UTC).date().isoformat())
     if client is None:
-        client = genai.Client(api_key=settings.llm_api_key)
+        client = _default_client()
 
     contents: list[Any] = [types.Part.from_bytes(data=image_png, mime_type="image/png"), prompt]
     data = _call_model(contents, client=client)
@@ -237,7 +295,7 @@ def health_check(*, client: _Client | None = None) -> list[ModelHealth]:
     repli, un nom faux en deuxième position passerait inaperçu tant que le
     premier répond, et ne se révélerait que le jour où il sature."""
     if client is None:
-        client = genai.Client(api_key=settings.llm_api_key)
+        client = _default_client()
 
     image = Image.new("RGB", (64, 64), color="white")
     buffer = io.BytesIO()

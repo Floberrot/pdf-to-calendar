@@ -89,3 +89,16 @@ def test_load_settings_custom_overrides():
     assert settings.tz == "UTC"
     assert settings.validation_weeks == 4
     assert settings.data_dir == "/data"
+
+
+def test_load_settings_thinking_level_defaults_to_low_and_can_be_disabled():
+    assert load_settings(dict(BASE_ENV)).llm_thinking_level == "low"
+    assert load_settings(dict(BASE_ENV, LLM_THINKING_LEVEL="HIGH")).llm_thinking_level == "high"
+    assert load_settings(dict(BASE_ENV, LLM_THINKING_LEVEL="none")).llm_thinking_level is None
+
+
+def test_load_settings_timeout():
+    assert load_settings(dict(BASE_ENV)).llm_timeout_seconds == 90
+    assert load_settings(dict(BASE_ENV, LLM_TIMEOUT_SECONDS="30")).llm_timeout_seconds == 30
+    with pytest.raises(RuntimeError):
+        load_settings(dict(BASE_ENV, LLM_TIMEOUT_SECONDS="vite"))

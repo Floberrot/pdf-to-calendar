@@ -13,6 +13,16 @@ import pypdfium2 as pdfium
 SCALE = 3
 
 
+def page_count(pdf_path: Path) -> int:
+    """Nombre de pages, sans rien rendre : refuser un PDF trop long avant le
+    travail coûteux."""
+    pdf = pdfium.PdfDocument(str(pdf_path))
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
+
+
 def render_pages(pdf_path: Path, output_dir: Path) -> list[Path]:
     """Rend chaque page de `pdf_path` en PNG dans `output_dir`.
 
@@ -26,7 +36,10 @@ def render_pages(pdf_path: Path, output_dir: Path) -> list[Path]:
             bitmap = page.render(scale=SCALE)
             image = bitmap.to_pil()
             path = output_dir / f"page_{index + 1}.png"
-            image.save(path, format="PNG")
+            # Compression minimale : ces images restent sur le disque du
+            # serveur le temps de l'import, la taille compte moins que le
+            # temps d'encodage (environ un tiers de moins par page).
+            image.save(path, format="PNG", compress_level=1)
             paths.append(path)
         return paths
     finally:
