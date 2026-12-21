@@ -7,7 +7,7 @@ une lecture globale, pour rester testable sans configuration.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
@@ -58,6 +58,20 @@ class ValidatedExtraction:
 @dataclass(frozen=True)
 class ValidationError:
     reason: ValidationReason
+    # Le créneau rejeté tel que renvoyé par le modèle (date, heures, lieu) :
+    # montré à la personne et journalisé, pour comprendre un rejet sans
+    # pouvoir rejouer l'appel au modèle.
+    creneau: dict[str, str] | None = field(default=None, compare=False)
+
+
+def _creneau_seen(raw_creneau: object) -> dict[str, str] | None:
+    if not isinstance(raw_creneau, dict):
+        return {"brut": str(raw_creneau)[:80]}
+    seen = {}
+    for key in ("date", "debut", "fin", "lieu"):
+        value = raw_creneau.get(key)
+        seen[key] = "(absent)" if value is None else (str(value).strip()[:40] or "(vide)")
+    return seen
 
 
 _HEURE = re.compile(r"(\d{1,2})\s*(?:[h:.]\s*(\d{2})?)?")
@@ -159,19 +173,19 @@ def validate(
             creneau_date = _shift_years(_parse_date(raw_creneau["date"]), year_shift)
             debut = _normalize_heure(raw_creneau["debut"])
             fin = _normalize_heure(raw_creneau["fin"])
-        except (KeyError, ValueError, TypeError):
-            return ValidationError("creneau_invalide")
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return ValidationError("creneau_invalide", _creneau_seen(raw_creneau))
 
         if creneau_date < periode_debut or creneau_date > periode_fin:
-            return ValidationError("creneau_hors_periode")
+            return ValidationError("creneau_hors_periode", _creneau_seen(raw_creneau))
 
         try:
             duration = _creneau_duration_hours(debut, fin)
         except ValueError:
-            return ValidationError("creneau_invalide")
+            return ValidationError("creneau_invalide", _creneau_seen(raw_creneau))
 
         if not (MIN_CRENEAU_HOURS <= duration <= MAX_CRENEAU_HOURS):
-            return ValidationError("creneau_duree_invalide")
+            return ValidationError("creneau_duree_invalide", _creneau_seen(raw_creneau))
 
         creneaux.append(
             Creneau(

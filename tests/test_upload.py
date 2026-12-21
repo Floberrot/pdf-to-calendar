@@ -542,6 +542,34 @@ def test_validation_failure_is_logged_with_the_period_read(client, tmp_path):
     assert "2020-01-06" in row["detail"]
 
 
+def test_invalid_slot_is_shown_logged_and_can_be_retried(client, tmp_path):
+    """Retour utilisateur : « Un créneau renvoyé par le modèle est invalide »
+    sur une découpe correcte, sans savoir lequel. Le créneau rejeté est montré
+    et journalisé, et l'analyse peut être relancée : la réponse du modèle
+    varie d'un appel à l'autre."""
+
+    def _empty_hour_extractor(image_png: bytes) -> dict:
+        payload = _fake_extraction_payload()
+        payload["creneaux"][0]["debut"] = ""
+        return payload
+
+    response = _upload_with_extractor(client, tmp_path, _empty_hour_extractor)
+
+    assert response.status_code == 200
+    assert "Un créneau renvoyé par le modèle est invalide." in response.text
+    assert "début « (vide) », fin « 17:00 »" in response.text
+    assert "Réessayer l&#39;analyse" in response.text or "Réessayer l'analyse" in response.text
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM imports WHERE email = ? AND step = 'validation' "
+            "ORDER BY ts DESC LIMIT 1",
+            ("ami@example.com",),
+        ).fetchone()
+    assert row is not None
+    assert "creneau_invalide" in row["detail"]
+    assert "17:00" in row["detail"]
+
+
 def test_preview_shows_slots_week_by_week_with_a_summary(client, tmp_path):
     response = _upload_with_extractor(client, tmp_path, _default_extractor)
 
