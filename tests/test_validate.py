@@ -331,3 +331,30 @@ def test_validate_rejects_a_period_that_no_year_can_bring_into_the_window():
 
 def test_shift_years_keeps_the_29th_of_february_valid():
     assert _shift_years(date(2028, 2, 29), -1) == date(2027, 2, 28)
+
+
+def test_rejected_slot_is_kept_for_the_error_message():
+    raw = _raw(
+        "2026-09-14",
+        "2026-09-20",
+        [{"date": "2026-09-15", "debut": None, "fin": "23:00", "lieu": "HMS"}],
+    )
+
+    result = validate(raw, validation_weeks=8, today=TODAY)
+
+    assert result == ValidationError("creneau_invalide")
+    assert result.creneau == {
+        "date": "2026-09-15",
+        "debut": "(absent)",
+        "fin": "23:00",
+        "lieu": "HMS",
+    }
+
+
+def test_slot_that_is_not_an_object_is_rejected_not_crashing():
+    raw = _raw("2026-09-14", "2026-09-20", ["15:30-23:00"])
+
+    result = validate(raw, validation_weeks=8, today=TODAY)
+
+    assert result == ValidationError("creneau_invalide")
+    assert result.creneau == {"brut": "15:30-23:00"}

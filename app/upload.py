@@ -59,8 +59,20 @@ EXTRACTION_CACHE_NAME = "extraction.json"
 # « Réessayer l'analyse » : relancer le modèle sans redéposer le PDF.
 MODEL_IMAGE_NAME = "model.png"
 PREVIEW_CONTEXT_NAME = "preview.json"
-# Échecs du modèle qu'un nouvel essai sur la même image peut résoudre.
-RETRYABLE_REASONS = {"modele_indisponible", "limite_atteinte", "extraction_echouee"}
+# Échecs du modèle qu'un nouvel essai sur la même image peut résoudre. Une
+# réponse mal formée (créneau illisible, période absente) en fait partie :
+# deux appels sur la même image ne renvoient pas la même chose (retour
+# utilisateur : « Un créneau renvoyé par le modèle est invalide » sur une
+# découpe correcte).
+RETRYABLE_REASONS = {
+    "modele_indisponible",
+    "limite_atteinte",
+    "extraction_echouee",
+    "periode_invalide",
+    "creneau_invalide",
+    "creneau_hors_periode",
+    "creneau_duree_invalide",
+}
 
 router = APIRouter(prefix="/upload", tags=["upload"])
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -103,6 +115,20 @@ ERROR_MESSAGES = {
     "creneau_hors_periode": "Un créneau détecté tombe en dehors de la période de l'en-tête.",
     "creneau_duree_invalide": "Un créneau détecté dure moins d'1 h ou plus de 14 h.",
 }
+
+
+def _error_message(error: ValidationError) -> str:
+    """Le message du motif, suivi du créneau rejeté s'il y en a un : la
+    personne voit ce que le modèle a lu de travers."""
+    message = ERROR_MESSAGES[error.reason]
+    if not error.creneau:
+        return message
+    seen = error.creneau
+    if "brut" in seen:
+        return f"{message} Lu : « {seen['brut']} »."
+    return (
+        f"{message} Lu pour le {seen['date']} : début « {seen['debut']} », fin « {seen['fin']} »."
+    )
 
 
 def get_extractor() -> Callable[..., dict]:
@@ -376,17 +402,21 @@ def _log_llm_failure(request: Request, user: CurrentUser, message: str) -> None:
     )
 
 
-def _log_validation_failure(request: Request, user: CurrentUser, reason: str, raw: dict) -> None:
-    """La période lue par le modèle, pour comprendre un rejet depuis la page
-    admin (ex. une année mal devinée) : des dates, rien de personnel."""
+def _log_validation_failure(
+    request: Request, user: CurrentUser, error: ValidationError, raw: dict
+) -> None:
+    """La période et le créneau rejeté lus par le modèle, pour comprendre un
+    rejet depuis la page admin (ex. une année mal devinée, une heure vide) :
+    des dates, des heures et un code de poste, rien de personnel."""
     log(
         request_id=getattr(request.state, "request_id", ""),
         email=user.email,
         step="validation",
         status="error",
         detail={
-            "motif": reason,
+            "motif": error.reason,
             "periode": raw.get("periode") if isinstance(raw, dict) else None,
+            "creneau": error.creneau,
             "annee_visible": raw.get("annee_visible") if isinstance(raw, dict) else None,
         },
     )
@@ -432,7 +462,7 @@ def _build_preview(
         raw = extractor(model_image)
         extraction = validate(raw, validation_weeks=settings.validation_weeks)
         if isinstance(extraction, ValidationError):
-            _log_validation_failure(request, user, extraction.reason, raw)
+            _log_validation_failure(request, user, extraction, raw)
     except RateLimitError as exc:
         logger.exception("Quota du modele atteint")
         _log_llm_failure(request, user, str(exc))
@@ -453,7 +483,7 @@ def _build_preview(
             upload_id,
             matched_text=matched_text,
             extraction=None,
-            error_message=ERROR_MESSAGES[extraction.reason],
+            error_message=_error_message(extraction),
             existing_events=None,
             wanted_text=wanted_text,
             name_check=name_check,
