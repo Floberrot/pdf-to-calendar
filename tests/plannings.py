@@ -65,7 +65,9 @@ class Grid:
     d'en-tête (`header_valign`) et les noms (`name_valign`) quand ils sont
     donnés. Avec `pad_y` réduit et `row_height` au-dessus du contenu, on
     obtient un export de tableur serré : dates collées en bas de leur case,
-    horaires en haut, nom centré."""
+    horaires en haut, nom centré. `split_fills` (lignes) : chaque personne
+    occupe deux lignes du tableur, peintes chacune d'un fond blanc dont le
+    bord commun, invisible, traverse le bas de la 1re ligne du nom."""
 
     dates: tuple[str, ...]
     people: tuple[tuple[str, tuple[str, ...]], ...]
@@ -81,6 +83,7 @@ class Grid:
     name_valign: Literal["top", "middle"] | None = None
     pad_y: float = PAD_Y
     row_height: float = 0.0
+    split_fills: bool = False
 
     def has(self, name: str) -> bool:
         return any(person == name for person, _ in self.people)
@@ -212,6 +215,16 @@ def _draw_grid(c: canvas.Canvas, grid: Grid, top: float, page_size: tuple[float,
         c.setFillGray(0.88)
         for index in range(2, len(matrix), 2):
             c.rect(left, bounds[index + 1], right - left, heights[index], stroke=0, fill=1)
+        c.setFillGray(0)
+
+    if grid.split_fills and grid.orientation == "rows":
+        c.setFillGray(1)
+        for r in range(1, len(matrix)):
+            lines = matrix[r][0].count("\n") + 1
+            name_top = bounds[r] - (heights[r] - lines * size * 1.2) / 2
+            split = name_top - size * 0.8 + 0.25 * size
+            c.rect(left, split, right - left, bounds[r] - split, stroke=0, fill=1)
+            c.rect(left, bounds[r + 1], right - left, split - bounds[r + 1], stroke=0, fill=1)
         c.setFillGray(0)
 
     for r, row in enumerate(matrix):

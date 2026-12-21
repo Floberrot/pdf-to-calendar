@@ -877,8 +877,16 @@ def _row_name_cell(page: _Page, cell: Rect, header_bottom: float) -> Rect:
             union = _bbox([cell, *in_column])
             rules = column_rules()
             low, high = sorted((column_box.top, cell.top))
+            # Un trait qui traverse le texte de la case ou celui du mot voisin
+            # ne les sépare pas : bord d'un fond de case invisible, à
+            # mi-hauteur d'une personne occupant deux lignes du tableur
+            # (retour utilisateur : « SURGAND » tapé seul ne remontait pas
+            # jusqu'à « Floran », traversé par un tel bord).
             if any(
-                low + 0.5 < y < high - 0.5 and not (cell.top <= y <= cell.bottom) for y in rules
+                low + 0.5 < y < high - 0.5
+                and not (cell.top <= y <= cell.bottom)
+                and not (column_box.top <= y <= column_box.bottom)
+                for y in rules
             ):
                 continue
             ruled = any(union.top - MaxPad <= y <= union.top + 0.5 for y in rules) and any(
@@ -1037,10 +1045,23 @@ def _is_scanned(pages: Sequence[_Page]) -> bool:
     return all(not page.words for page in pages)
 
 
+# Écart vertical maximal entre deux caractères d'un même mot. pdfplumber
+# regroupe d'abord les caractères en lignes avec cette tolérance (3 par
+# défaut), de proche en proche : dans un export de tableur serré, « Floran »,
+# « SURGAND » et les deux lignes d'horaires, décalés chacun de moins de 3 pt,
+# formaient une seule ligne, triée par x, où leurs lettres s'entrelaçaient
+# (« F lo ra n », « SU R G A ND », « 1 3 : 0 0 »). Les chiffres d'horaires
+# isolés passaient alors pour des numéros de jour, et la ligne d'une autre
+# personne pour l'en-tête de dates. Les lettres d'un même mot ont la même
+# hauteur : 1 pt suffit, le regroupement en lignes visuelles reste fait par
+# `_group_lines`.
+WordYTolerance = 1.0
+
+
 def _page_words(page) -> list[_Word]:
     return [
         _Word(w["text"], float(w["x0"]), float(w["top"]), float(w["x1"]), float(w["bottom"]))
-        for w in page.extract_words()
+        for w in page.extract_words(y_tolerance=WordYTolerance)
     ]
 
 
