@@ -838,7 +838,16 @@ def _row_name_cell(page: _Page, cell: Rect, header_bottom: float) -> Rect:
     les sépare, si elles sont à moins d'un interligne, et si l'une des deux ne
     contient que le nom — ou si des traits proches encadrent les deux, comme
     dans une grille. Sans cette dernière condition, deux personnes sur des
-    lignes serrées et sans traits seraient confondues."""
+    lignes serrées et sans traits seraient confondues.
+
+    La deuxième ligne du nom peut aussi être une ligne de texte qui chevauche
+    déjà la case en hauteur. Retour utilisateur (export de tableur, « Floran »
+    puis « SURGAND » centrés dans une case haute, horaires collés en haut) :
+    « SURGAND » tombait sur la même ligne de texte que la 2e ligne d'horaires,
+    qui chevauche « Floran » ; elle était prise pour une ligne déjà dans la
+    case, « SURGAND » n'y était jamais ajouté et la 2e ligne d'horaires était
+    coupée. On regarde donc les mots de la colonne hors de la case, quelle
+    que soit leur ligne, et l'écart se mesure sur eux."""
     gap_limit = CellLineGapRatio * page.text_height
 
     def column_rules() -> list[float]:
@@ -852,15 +861,22 @@ def _row_name_cell(page: _Page, cell: Rect, header_bottom: float) -> Rect:
         grown = False
         own_lines = [line for line in page.lines if _y_overlap(line, cell.top, cell.bottom) > 0]
         for line in page.lines:
-            if line in own_lines or line.top < header_bottom - 0.5:
+            if line.top < header_bottom - 0.5:
                 continue
-            in_column = [w for w in line.words if _x_overlap(w, cell.x0, cell.x1) > 0]
-            gap = max(line.top - cell.bottom, cell.top - line.bottom)
-            if not in_column or gap > gap_limit:
+            in_column = [
+                w
+                for w in line.words
+                if _x_overlap(w, cell.x0, cell.x1) > 0 and not _inside(w, cell)
+            ]
+            if not in_column:
+                continue
+            column_box = _bbox(in_column)
+            gap = max(column_box.top - cell.bottom, cell.top - column_box.bottom)
+            if gap > gap_limit:
                 continue
             union = _bbox([cell, *in_column])
             rules = column_rules()
-            low, high = sorted((line.top, cell.top))
+            low, high = sorted((column_box.top, cell.top))
             if any(
                 low + 0.5 < y < high - 0.5 and not (cell.top <= y <= cell.bottom) for y in rules
             ):
@@ -880,12 +896,29 @@ def _rows_block(page: _Page, run: _Run, match: _NameMatch) -> Block:
     gap = CellLineGapRatio * page.text_height
     header_box = run.rect
 
+    # L'en-tête ne descend pas sous le trait qui le sépare des personnes.
+    # Retour utilisateur (export de tableur) : dates collées en bas de leur
+    # case, horaires de la première personne collés en haut de la sienne ; le
+    # blanc entre les deux faisait moins d'une demi-ligne et toute la ligne de
+    # la première personne passait pour la suite de l'en-tête.
+    header_middle = (header_box.top + header_box.bottom) / 2
+    header_width = header_box.x1 - header_box.x0
+    floor = min(
+        (
+            r.top
+            for r in page.h_rules
+            if r.top > header_middle
+            and _x_overlap(r, header_box.x0, header_box.x1) >= RuleCoverage * header_width
+        ),
+        default=page.height,
+    )
+
     header_top, header_bottom, header_words = _cluster(
         page.lines,
         header_box.top,
         header_box.bottom,
         gap,
-        lambda line: line.bottom <= match.rect.top + 0.5,
+        lambda line: line.bottom <= match.rect.top + 0.5 and (line.top + line.bottom) / 2 < floor,
     )
     name = _row_name_cell(page, match.rect, header_bottom)
     span_x0, span_x1 = min(name.x0, header_box.x0), max(name.x1, header_box.x1)
